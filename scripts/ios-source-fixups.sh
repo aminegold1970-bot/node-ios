@@ -34,6 +34,41 @@ open(f, "w").write(s)
 print("fixup: configure.py builds Rust crates for aarch64-apple-ios")
 PY
 
+# --- Rust crates: host tools need a macOS archive, not the iOS one ---
+# configure.py sets cargo_rust_target globally, so both toolsets currently
+# build/link the same iOS libnode_crates.a. Host executables (mksnapshot,
+# node_js2c, ...) are macOS binaries and ld64 rejects that archive. Override
+# the cargo flags and library path for the host toolset only; the target
+# toolset keeps the iOS archive from configure.py above.
+python3 - "deps/crates/crates.gyp" <<'PY'
+import sys
+f = sys.argv[1]
+s = open(f).read()
+old = """      'conditions': [
+        ['OS=="win"', {
+          'actions': [
+"""
+new = """      'conditions': [
+        # Host tools must link a macOS archive; the iOS Rust target is only
+        # for the target toolset. configure.py sets cargo_rust_target globally,
+        # so override both the cargo flags and library path for host here.
+        ['_toolset=="host"', {
+          'variables': {
+            'cargo_build_flags': ['--release'],
+            'node_crates_libpath': '<(SHARED_INTERMEDIATE_DIR)/release/<(STATIC_LIB_PREFIX)node_crates<(STATIC_LIB_SUFFIX)',
+          },
+        }],
+        ['OS=="win"', {
+          'actions': [
+"""
+if s.count(old) != 1:
+    raise SystemExit("crates.gyp node_crates conditions anchor not found — layout changed?")
+if "node_crates_libpath" in new and new not in s:
+    s = s.replace(old, new, 1)
+open(f, "w").write(s)
+print("fixup: host toolset builds Rust crates for macOS; target stays iOS")
+PY
+
 # --- gyp make generator: drop GNU --start-group/--end-group ---
 # For flavor=="ios" the make generator uses the Linux link template, which wraps the
 # static libs in `-Wl,--start-group ... -Wl,--end-group`. Apple's ld64 (used for BOTH the
