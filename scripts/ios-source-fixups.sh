@@ -69,6 +69,47 @@ open(f, "w").write(s)
 print("fixup: host toolset builds Rust crates for macOS; target stays iOS")
 PY
 
+# --- Host V8 tools don't need Temporal/Rust ---
+# mksnapshot and friends are macOS executables built from the host toolset.
+# Upstream v8.gyp pulls temporal_capi (and thus libnode_crates.a) into V8 for
+# both toolsets. On iOS cross-builds the only Rust archive we build is the
+# iOS one, so linking it into a macOS host tool fails. Host tools never run
+# Temporal JS during the build, so drop that dependency for the host toolset.
+python3 - "tools/v8_gypfiles/v8.gyp" <<'PY'
+import sys
+f = sys.argv[1]
+s = open(f).read()
+old1 = """        ['v8_enable_temporal_support==1 and node_shared_temporal_capi=="false"', {
+          'dependencies': [
+            '../../deps/crates/crates.gyp:temporal_capi',
+          ],
+        }],
+"""
+new1 = """        ['v8_enable_temporal_support==1 and node_shared_temporal_capi=="false" and _toolset!="host"', {
+          'dependencies': [
+            '../../deps/crates/crates.gyp:temporal_capi',
+          ],
+        }],
+"""
+old2 = """            ['node_shared_temporal_capi=="false"', {
+              'dependencies': [
+                '../../deps/crates/crates.gyp:temporal_capi',
+              ],
+            }],
+"""
+new2 = """            ['node_shared_temporal_capi=="false" and _toolset!="host"', {
+              'dependencies': [
+                '../../deps/crates/crates.gyp:temporal_capi',
+              ],
+            }],
+"""
+if s.count(old1) != 1 or s.count(old2) != 1:
+    raise SystemExit("v8.gyp temporal_capi anchors not found — V8 layout changed?")
+s = s.replace(old1, new1, 1).replace(old2, new2, 1)
+open(f, "w").write(s)
+print("fixup: host V8 toolset skips Temporal/Rust dependency")
+PY
+
 # --- gyp make generator: drop GNU --start-group/--end-group ---
 # For flavor=="ios" the make generator uses the Linux link template, which wraps the
 # static libs in `-Wl,--start-group ... -Wl,--end-group`. Apple's ld64 (used for BOTH the
