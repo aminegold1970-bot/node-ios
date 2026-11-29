@@ -53,6 +53,36 @@ open(p, "w").write(s)
 print("fixup: stripped -Wl,--start-group/--end-group from gyp make link templates")
 PY
 
+# --- Ninja: separate host/target SHARED_INTERMEDIATE_DIR ---
+# Node's V8 gyp targets declare 'toolsets': ['host', 'target'] for actions that
+# write to SHARED_INTERMEDIATE_DIR ($!PRODUCT_DIR/gen). With --cross-compiling,
+# gyp's Ninja generator emits both toolsets into the same build.ninja graph, so
+# Ninja rejects the duplicate output edges ("multiple rules generate
+# .../js_protocol.stamp"). The make generator tolerated this because the two
+# makefiles are separate. Redirect host-toolset generated files to gen.host;
+# include dirs go through the same ExpandSpecial path, so both toolsets stay
+# self-consistent.
+python3 - "tools/gyp/pylib/gyp/generator/ninja.py" <<'PY'
+import sys
+f = sys.argv[1]
+s = open(f).read()
+old = '        if (PRODUCT_DIR := "$!PRODUCT_DIR") in path:\n'
+new = '''        # Cross-compile: host/toolset actions share $!PRODUCT_DIR/gen with the
+        # target toolset, which makes Ninja see duplicate output rules. Give the
+        # host toolset its own generated-file subtree (include dirs use this
+        # same expansion, so both toolsets remain consistent).
+        if getattr(self, "toolset", "target") != "target":
+            path = path.replace("$!PRODUCT_DIR/gen/", "$!PRODUCT_DIR/gen.host/")
+            path = path.replace("$!PRODUCT_DIR/gen", "$!PRODUCT_DIR/gen.host")
+''' + old
+if s.count(old) != 1:
+    raise SystemExit("ninja.py ExpandSpecial anchor not found — gyp layout changed?")
+if "gen.host" not in s:
+    s = s.replace(old, new, 1)
+open(f, "w").write(s)
+print("fixup: Ninja host toolset uses gen.host (no duplicate shared outputs)")
+PY
+
 # --- Node crypto: macOS-only keychain CA reader ---
 # src/crypto/crypto_context.cc guards its macOS system-keychain cert reader with
 # `#ifdef __APPLE__`, but it uses SecTrustSettings* — a macOS-only Security API absent on
