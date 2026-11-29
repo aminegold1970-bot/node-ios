@@ -99,6 +99,25 @@ open(f, "w").write(s)
 print("fixup: common.gypi links CoreFoundation/CoreServices/Security on iOS")
 PY
 
+# --- Faster cross-compile: -O2 instead of -O3 for Release ---
+# This only changes how fast the host compiler optimizes the Node binary; it
+# does not touch V8's JIT/Tiering code generation or the mprotect W^X patch.
+# V8 is thousands of translation units, so -O3 dominates the 3-core runner's
+# build time. -O2 is the standard release-friendly tradeoff here.
+python3 - "common.gypi" <<'PY'
+import sys
+f = sys.argv[1]
+s = open(f).read()
+old = "        'cflags': [ '-O3' ],"
+new = "        'cflags': [ '-O2' ],  # iOS cross-build: faster CI; JIT unchanged"
+if old in s:
+    s = s.replace(old, new, 1)
+elif "'cflags': [ '-O2' ]" not in s:
+    raise SystemExit("common.gypi -O3 anchor not found — Node layout changed?")
+open(f, "w").write(s)
+print("fixup: Release uses -O2 (faster cross-compile, full JIT unchanged)")
+PY
+
 # --- V8: don't use MAP_JIT on iOS ---
 # platform-posix.cc requests MAP_JIT pages for all Darwin. On the A9 MAP_JIT returns EINVAL
 # (it's an A11+/APRR feature), so we exclude iOS and let V8 fall back to plain anonymous

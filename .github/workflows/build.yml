@@ -39,6 +39,7 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           brew list ldid  >/dev/null 2>&1 || brew install ldid
           brew list ccache >/dev/null 2>&1 || brew install ccache
+          brew list ninja >/dev/null 2>&1 || brew install ninja
           # Node 26's Temporal crates are linked into the iOS binary, so the
           # Rust standard library must be available for the iOS target too.
           rustup target add aarch64-apple-ios
@@ -64,7 +65,7 @@ jobs:
           set -euxo pipefail
           export IPHONEOS_DEPLOYMENT_TARGET="$IOS_MIN"
           SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-          export CCACHE_DIR="$HOME/.ccache" CCACHE_MAXSIZE=3G
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_MAXSIZE=5G
           export CC="ccache clang -arch arm64 -isysroot $SDK -miphoneos-version-min=$IOS_MIN"
           export CXX="ccache clang++ -std=gnu++20 -arch arm64 -isysroot $SDK -miphoneos-version-min=$IOS_MIN"
           export CC_host="ccache clang"
@@ -75,25 +76,27 @@ jobs:
             --dest-os=ios --dest-cpu=arm64 --cross-compiling \
             --with-intl=small-icu --without-npm \
             --without-node-snapshot --without-node-code-cache --without-inspector \
-            --openssl-no-asm
+            --ninja --openssl-no-asm
 
       - name: Build
         working-directory: node-src
         run: |
           set -uxo pipefail
-          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_DIR="$HOME/.ccache" CCACHE_MAXSIZE=5G
           set +e
-          # -j2 (not logicalcpu=3): the V8 W^X JIT patch flips a macro in build_config.h,
-          # which is included across ALL of V8, so every V8 TU is a cold ccache miss. Three
-          # concurrent cold -O3 V8 compiles OOM-kill the 3-core/7GB macOS runner (silent
-          # SIGKILL, no clang error). -j2 keeps peak memory under the ceiling.
-          make -j2 2>&1 | tee build.log
+          # Build only the shipped binary. The default out/Release target also
+          # compiles/links cctest, embedtest, and fuzz stubs we never use; that
+          # was a whole extra gyp subtree (and a needless cctest link failure).
+          # Ninja schedules better than gyp's makefiles, and -O2 (set in the
+          # source fixups) cuts cold V8 compile time. Keep -j2: three concurrent
+          # cold V8 compiles OOM-kill the 3-core/7GB macOS runner.
+          ninja -C out/Release -j2 node 2>&1 | tee build.log
           rc=${PIPESTATUS[0]}
-          echo "make rc=$rc"
+          echo "ninja rc=$rc"
           set -e
           if [ "$rc" -ne 0 ]; then
             echo "=== errors ==="
-            grep -nE "error:|fatal error|Error [0-9]|ld: |Undefined symbols|clang: error" build.log \
+            grep -nE "error:|fatal error|Error [0-9]|ld: |Undefined symbols|clang: error|FAILED:|ninja: build stopped" build.log \
               | grep -viE "no newline|Wnewline-eof|#warning|_GLIBCXX" | tail -60
             exit 1
           fi
