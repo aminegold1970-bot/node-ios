@@ -39,6 +39,9 @@ jobs:
           xcrun --sdk iphoneos --show-sdk-version
           brew list ldid  >/dev/null 2>&1 || brew install ldid
           brew list ccache >/dev/null 2>&1 || brew install ccache
+          # Node 26's Temporal crates are linked into the iOS binary, so the
+          # Rust standard library must be available for the iOS target too.
+          rustup target add aarch64-apple-ios
 
       - name: ccache
         uses: actions/cache@v4

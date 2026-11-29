@@ -7,6 +7,33 @@ set -eux
 SRC="${1:?usage: ios-source-fixups.sh <node-src-dir>}"
 cd "$SRC"
 
+# --- Rust crates: build for the iOS target, not the macOS host ---
+# Node 26's Temporal support is implemented by Rust crates in deps/crates. For
+# flavor=="ios" configure.py leaves cargo_rust_target empty, so `cargo rustc`
+# emits a macOS libnode_crates.a and ld64 rejects it when linking the iOS
+# binaries ("building for 'iOS', but linking ... built for 'macOS'"). Mirror the
+# Windows cross-compile path and set the explicit iOS arm64 Rust target triple.
+python3 - "configure.py" <<'PY'
+import sys
+f = sys.argv[1]
+s = open(f).read()
+old = """  o['variables']['cargo_rust_target'] = ''
+  if flavor == 'win':
+"""
+new = """  # iOS cross-build: cargo must produce an iOS arm64 archive for the target
+  # toolset; otherwise libnode_crates.a is built for macOS and ld64 rejects it.
+  o['variables']['cargo_rust_target'] = (
+      'aarch64-apple-ios' if flavor == 'ios' and target_arch == 'arm64' else '')
+  if flavor == 'win':
+"""
+if old not in s:
+    raise SystemExit("configure.py cargo_rust_target anchor not found — Node layout changed?")
+if "aarch64-apple-ios" not in s:
+    s = s.replace(old, new, 1)
+open(f, "w").write(s)
+print("fixup: configure.py builds Rust crates for aarch64-apple-ios")
+PY
+
 # --- gyp make generator: drop GNU --start-group/--end-group ---
 # For flavor=="ios" the make generator uses the Linux link template, which wraps the
 # static libs in `-Wl,--start-group ... -Wl,--end-group`. Apple's ld64 (used for BOTH the
