@@ -2,6 +2,7 @@
 # iOS cross-compile source fixups for the Node.js tree.
 # Applied after clone, before configure. Accumulates targeted deltas for iOS-SDK
 # mismatches in Node's bundled deps (cheaper + more version-robust than .patch files).
+# Handles both the V8 12.4 layout (Node 22) and the V8 14.6 layout (Node 26).
 set -eux
 SRC="${1:?usage: ios-source-fixups.sh <node-src-dir>}"
 cd "$SRC"
@@ -74,7 +75,7 @@ PY
 # --- V8: don't use MAP_JIT on iOS ---
 # platform-posix.cc requests MAP_JIT pages for all Darwin. On the A9 MAP_JIT returns EINVAL
 # (it's an A11+/APRR feature), so we exclude iOS and let V8 fall back to plain anonymous
-# pages that our mprotect W^X mechanism (below) can flip. iOS-only.
+# pages that our mprotect W^X mechanism (below) can flip.
 python3 - "deps/v8/src/base/platform/platform-posix.cc" <<'PY'
 import sys
 f = sys.argv[1]
@@ -93,34 +94,62 @@ PY
 # --- V8: full JIT on pre-APRR iOS (A9/A10) via mprotect W^X ---
 # V8 only WRAPS its code-space writes (allocation, free-list, GC, patching) in
 # "make-writable-first" scopes when V8_HAS_PTHREAD_JIT_WRITE_PROTECT is set — which
-# build_config.h hard-codes OFF for real iOS devices (on only for macOS + iOS simulator).
-# With it off, V8 assumes code memory is permanently RWX and writes unguarded; those writes
-# then fault the instant a page is RX (observed on-device: EXC_BAD_ACCESS code=2, a WRITE
-# fault, in FreeListManyCachedFastPathBase::Allocate during Sparkplug code allocation).
-# Fix, 4 files:
+# build_config.h hard-codes OFF for real iOS devices. With it off, V8 assumes code memory is
+# permanently RWX and writes unguarded; those writes then fault the instant a page is RX.
+# Fix, 4-6 files:
 #   (A) turn the macro ON for iOS device too -> activates ALL of V8's write wrapping
 #       (the machinery is already correct for APRR Macs; it was just switched off).
 #   (B/C) reroute the actual flip primitive from pthread_jit_write_protect_np (a no-op on
-#       the A9) to mprotect over the registered code range.
-#   (D) register that bounded code region, and skip the macOS-only RWX code-range setup on
-#       iOS (iOS rejects RWX; committed code pages start RW).
-# Run node --predictable so the process-wide mprotect flip has no W^X race with a
-# background compiler thread.
+#       the A9) to mprotect over the registered code range(s).
+#   (D) register the bounded JS code region, and skip the macOS-only RWX code-range setup
+#       on iOS (iOS rejects RWX; committed code pages start RW).
+#   (E) do the same for the WASM code space, which has its own code regions.
+# Run node --predictable --single-threaded so the process-wide mprotect flip has no W^X
+# race with a background compiler thread.
 python3 - <<'PY'
+def read(path):
+    with open(path) as f:
+        return f.read()
+
 def patch(path, anchor, inject):
-    s = open(path).read()
+    s = read(path)
     if anchor not in s:
-        raise SystemExit("anchor NOT found in " + path + " :: " + repr(anchor[:70]))
-    open(path, "w").write(s.replace(anchor, inject, 1))
+        raise SystemExit("anchor NOT found in " + path + " :: " + repr(anchor[:90]))
+    with open(path, "w") as f:
+        f.write(s.replace(anchor, inject, 1))
 
 # (A) build_config.h: enable the pthread-JIT-write-protect macro on iOS device too.
-patch("deps/v8/src/base/build_config.h",
-'''#if defined(V8_HOST_ARCH_ARM64) && \\
+# Node 22 (V8 12.4) and Node 26 (V8 14.6) differ in the surrounding condition.
+old_a = '''#if defined(V8_HOST_ARCH_ARM64) && \\
     (defined(V8_OS_MACOS) || (defined(V8_OS_IOS) && TARGET_OS_SIMULATOR))
-#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1''',
-'''#if defined(V8_HOST_ARCH_ARM64) && \\
+#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1'''
+new_a = '''#if defined(V8_HOST_ARCH_ARM64) && \\
     (defined(V8_OS_MACOS) || defined(V8_OS_IOS))
-#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1''')
+#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1'''
+v26_a = '''// pthread_jit_write_protect is only available on arm64 Mac.
+#if defined(V8_HOST_ARCH_ARM64) && defined(V8_OS_MACOS)
+#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1
+#else
+#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 0
+#endif'''
+v26_a_inject = '''// pthread_jit_write_protect is only available on arm64 Mac; on real iOS we
+// enable the same write-wrapping machinery but reroute the flip to mprotect
+// W^X over registered code ranges (see platform-darwin.cc).
+#if defined(V8_HOST_ARCH_ARM64) && \\
+    (defined(V8_OS_MACOS) || defined(V8_OS_IOS))
+#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 1
+#else
+#define V8_HAS_PTHREAD_JIT_WRITE_PROTECT 0
+#endif'''
+bc = "deps/v8/src/base/build_config.h"
+if old_a in read(bc):
+    patch(bc, old_a, new_a)
+    print("fixup: build_config.h V8_HAS_PTHREAD_JIT_WRITE_PROTECT enabled for iOS (V8 12.4)")
+elif v26_a in read(bc):
+    patch(bc, v26_a, v26_a_inject)
+    print("fixup: build_config.h V8_HAS_PTHREAD_JIT_WRITE_PROTECT enabled for iOS (V8 14.6)")
+else:
+    raise SystemExit("build_config.h JIT macro anchor not found — V8 layout changed?")
 
 # (B) platform.h: declare RegisterJitRange alongside SetJitWriteProtected.
 patch("deps/v8/src/base/platform/platform.h",
@@ -135,8 +164,8 @@ V8_BASE_EXPORT void RegisterJitRange(void* base, size_t size);
 #endif''')
 
 # (C) platform-darwin.cc: on iOS the flip is done directly with mprotect (exactly
-# what the on-device probe validated) over the registered range. The stock definition
-# is guarded to NON-iOS; add the iOS one after its #endif.
+# what the on-device probe validated) over each registered code range. The stock
+# definition is guarded to NON-iOS; add the iOS one after its #endif.
 patch("deps/v8/src/base/platform/platform-darwin.cc",
 '''V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
   pthread_jit_write_protect_np(enable);
@@ -158,9 +187,9 @@ patch("deps/v8/src/base/platform/platform-darwin.cc",
 // and every committed WASM code region (registered in wasm-code-manager.cc) --
 // WASM has its own code space that the single JS range does not cover, so a
 // one-range flip leaves WASM pages RW and their jump table faults on execute.
-// Nesting is handled by RwxMemoryWriteScope, which calls this only at the
-// outermost level. Run node --predictable --single-threaded so the process-wide
-// flip has no W^X race with a background compiler thread.
+// Nesting is tracked thread-locally: only the outermost write scope may flip.
+// Run node --predictable --single-threaded so the process-wide flip has no W^X
+// race with a background compiler thread.
 namespace {
 struct JitRange {
   void* base;
@@ -169,6 +198,7 @@ struct JitRange {
 constexpr int kMaxJitRanges = 256;
 JitRange g_jit_ranges[kMaxJitRanges];
 int g_jit_range_count = 0;
+thread_local int g_jit_write_nesting = 0;
 }  // namespace
 V8_BASE_EXPORT void RegisterJitRange(void* base, size_t size) {
   if (base == nullptr || size == 0) return;
@@ -185,6 +215,12 @@ V8_BASE_EXPORT void RegisterJitRange(void* base, size_t size) {
   }
 }
 V8_BASE_EXPORT void SetJitWriteProtected(int enable) {
+  if (enable == 0) {
+    if (++g_jit_write_nesting > 1) return;  // nested: already writable
+  } else {
+    if (g_jit_write_nesting == 0) return;   // already executable
+    if (--g_jit_write_nesting > 0) return;  // outer scope still writable
+  }
   int prot = enable ? (PROT_READ | PROT_EXEC) : (PROT_READ | PROT_WRITE);
   for (int i = 0; i < g_jit_range_count; i++) {
     // Best-effort: a registered range can be unmapped during isolate/heap
@@ -207,17 +243,61 @@ patch("deps/v8/src/heap/code-range.cc",
 '''#include "src/utils/allocation.h"
 #include "src/base/platform/platform.h"''')
 
-# (D) code-range.cc: on iOS skip the macOS-only RWX code-range setup (iOS rejects
-# RWX and CHECK_EQ(reserved_area,0) may not hold) and instead register the bounded
-# code region for the mprotect flip. Committed code pages start RW.
-patch("deps/v8/src/heap/code-range.cc",
+cr = "deps/v8/src/heap/code-range.cc"
+if "params.page_initialization_mode =" in read(cr):
+    # V8 14.6 (Node 26): code pages are recommitted with madvise-only on Darwin,
+    # which assumes MAP_JIT gave them RWX. On iOS that leaves them PROT_NONE.
+    # Switch to SetPermissions-on-allocation so the RWX request is downgraded
+    # to RW by iOS, then register the region for the W^X flip.
+    patch(cr,
+'''    params.permissions = PageAllocator::Permission::kNoAccessWillJitLater;
+    params.page_initialization_mode =
+        base::PageInitializationMode::kRecommitOnly;
+    params.page_freeing_mode = base::PageFreeingMode::kDiscard;
+  }''',
+'''#if defined(V8_OS_IOS)
+    // No APRR/MAP_JIT on iOS devices: RecommitPages() only madvises, so code
+    // pages would stay PROT_NONE. Commit them on allocation instead; the RWX
+    // request is silently downgraded to RW, which our mprotect W^X scope then
+    // flips RW<->RX over the registered code range.
+    params.permissions = PageAllocator::Permission::kNoAccess;
+    params.page_initialization_mode =
+        base::PageInitializationMode::kAllocatedPagesCanBeUninitialized;
+    params.page_freeing_mode = base::PageFreeingMode::kDiscard;
+#else
+    params.permissions = PageAllocator::Permission::kNoAccessWillJitLater;
+    params.page_initialization_mode =
+        base::PageInitializationMode::kRecommitOnly;
+    params.page_freeing_mode = base::PageFreeingMode::kDiscard;
+#endif
+  }''')
+    patch(cr,
+'''#endif  // !defined(V8_OS_WIN)
+
+  return true;
+}''',
+'''#endif  // !defined(V8_OS_WIN)
+
+#if defined(V8_OS_IOS)
+  // JS code range: register the bounded allocatable region so the outermost
+  // RwxMemoryWriteScope can flip it RW<->RX with mprotect.
+  ::v8::base::RegisterJitRange(
+      reinterpret_cast<void*>(page_allocator_->begin()),
+      page_allocator_->size());
+#endif
+  return true;
+}''')
+    print("fixup: code-range.cc commits code pages RW on iOS and registers JS code range (V8 14.6)")
+else:
+    # V8 12.4 (Node 22): skip the macOS-only global RWX code-range setup and
+    # register the bounded region instead. Committed code pages start RW.
+    patch(cr,
 '''  if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT &&
       params.jit == JitPermission::kMapAsJittable) {''',
 '''#if !defined(V8_OS_IOS)
   if (V8_HEAP_USE_PTHREAD_JIT_WRITE_PROTECT &&
       params.jit == JitPermission::kMapAsJittable) {''')
-
-patch("deps/v8/src/heap/code-range.cc",
+    patch(cr,
 '''    if (!params.page_allocator->DiscardSystemPages(base, size)) return false;
   }
   return true;
@@ -231,20 +311,42 @@ patch("deps/v8/src/heap/code-range.cc",
 #endif
   return true;
 }''')
+    print("fixup: code-range.cc registers JS code range for W^X flip (V8 12.4)")
 
-# (E) wasm-code-manager.cc: WASM has its OWN code space (separate from the JS
-# code range), committed via WasmCodeManager::Commit with kReadWriteExecute. On
-# iOS that RWX request is silently downgraded to RW, so WASM code is never
-# executable -> its jump table faults on the first call (observed on-device:
-# EXC_BAD_ACCESS code=2 executing a RW WASM jump-table page, right after
-# WebAssembly.Module compiles). WASM code writes already go through
-# RwxMemoryWriteScope -> base::SetJitWriteProtected (same chain the JS JIT uses),
-# so the ONLY missing piece is that the WASM region isn't in the flip's range
-# set. Fix: commit the WASM region RW (not the downgraded RWX) and register it,
-# so the same mprotect W^X flip toggles it RW<->RX exactly like the JS range.
-#
-# (E1) request kReadWrite on iOS instead of kReadWriteExecute.
-patch("deps/v8/src/wasm/wasm-code-manager.cc",
+# (E) WASM has its OWN code space (separate from the JS code range), committed
+# via WasmCodeManager::Commit. On iOS that RWX request is silently downgraded
+# to RW (or, in V8 14.6, not applied at all because RecommitPages only madvises),
+# so WASM code would never become executable -> its jump table faults on the
+# first call. Fix: commit the WASM region RW and register it with the same
+# mprotect W^X flip the JS code range uses.
+wm = "deps/v8/src/wasm/wasm-code-manager.cc"
+if 'TRACE_HEAP("Setting rwx permissions' in read(wm):
+    patch(wm,
+'''  TRACE_HEAP("Setting rwx permissions for 0x%" PRIxPTR ":0x%" PRIxPTR "\\n",
+             region.begin(), region.end());
+  bool success = GetPageAllocator()->RecommitPages(
+      reinterpret_cast<void*>(region.begin()), region.size(),
+      PageAllocator::kReadWriteExecute);''',
+'''  TRACE_HEAP("Setting rwx permissions for 0x%" PRIxPTR ":0x%" PRIxPTR "\\n",
+             region.begin(), region.end());
+#if defined(V8_OS_IOS)
+  // No MAP_JIT: RecommitPages() only madvises (it assumes MAP_JIT pages are
+  // already RWX), leaving these pages PROT_NONE. Commit RW instead and register
+  // the region with the same mprotect W^X flip the JS code range uses.
+  bool success = SetPermissions(GetPageAllocator(), region.begin(),
+                                region.size(), PageAllocator::kReadWrite);
+  if (success) {
+    ::v8::base::RegisterJitRange(reinterpret_cast<void*>(region.begin()),
+                                 region.size());
+  }
+#else
+  bool success = GetPageAllocator()->RecommitPages(
+      reinterpret_cast<void*>(region.begin()), region.size(),
+      PageAllocator::kReadWriteExecute);
+#endif''')
+    print("fixup: wasm-code-manager.cc commits WASM code RW and registers WASM ranges (V8 14.6)")
+else:
+    patch(wm,
 '''  // Allocate with RWX permissions; this will be restricted via PKU if
   // available and enabled.
   PageAllocator::Permission permission = PageAllocator::kReadWriteExecute;''',
@@ -259,9 +361,7 @@ patch("deps/v8/src/wasm/wasm-code-manager.cc",
 #else
   PageAllocator::Permission permission = PageAllocator::kReadWriteExecute;
 #endif''')
-
-# (E2) after the (non-PKU) commit succeeds, register the WASM region for the flip.
-patch("deps/v8/src/wasm/wasm-code-manager.cc",
+    patch(wm,
 '''    success = SetPermissions(GetPlatformPageAllocator(), region.begin(),
                              region.size(), permission);
   }
@@ -278,6 +378,7 @@ patch("deps/v8/src/wasm/wasm-code-manager.cc",
   }
 
   if (V8_UNLIKELY(!success)) {''')
+    print("fixup: wasm-code-manager.cc commits WASM code RW and registers WASM ranges (V8 12.4)")
 
 print("fixup: iOS full-JIT via mprotect W^X (multi-range flip; JS code range + WASM code regions; build_config/platform.h/platform-darwin/code-range/wasm-code-manager)")
 PY
