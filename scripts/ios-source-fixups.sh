@@ -72,8 +72,10 @@ new = '''        # Cross-compile: host/toolset actions share $!PRODUCT_DIR/gen w
         # host toolset its own generated-file subtree (include dirs use this
         # same expansion, so both toolsets remain consistent).
         if getattr(self, "toolset", "target") != "target":
+            import re
             path = path.replace("$!PRODUCT_DIR/gen/", "$!PRODUCT_DIR/gen.host/")
-            path = path.replace("$!PRODUCT_DIR/gen", "$!PRODUCT_DIR/gen.host")
+            path = re.sub(r"\$!PRODUCT_DIR/gen(?![/\w.-])",
+                          "$!PRODUCT_DIR/gen.host", path)
 ''' + old
 if s.count(old) != 1:
     raise SystemExit("ninja.py ExpandSpecial anchor not found — gyp layout changed?")
