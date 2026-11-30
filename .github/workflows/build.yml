@@ -122,5 +122,5 @@ jobs:
           gh release view "$NODE_REF" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$NODE_REF" -R "$GITHUB_REPOSITORY" \
                  --title "Node $NODE_REF for iOS arm64" \
-                 --notes "Cross-compiled Node $NODE_REF for iOS 15+ arm64 (A9-A13), with full JIT (JavaScript + WebAssembly) via mprotect W^X enabled by default. Signed with get-task-allow only: use TrollStore Open with JIT (Developer Mode on iOS 16+) or StikDebug on the app containing this binary. Plain 'node app.js' now uses JIT; --jitless remains as an explicit fallback, and --predictable --single-threaded can still be used for W^X stability." --prerelease
+                 --notes "Cross-compiled Node $NODE_REF for iOS 15+ arm64 (A9-A13), with full JIT (JavaScript + WebAssembly) via mprotect W^X enabled by default. V8's predictable and single-threaded modes are also on by default for W^X stability. Signed with get-task-allow only: use TrollStore Open with JIT (Developer Mode on iOS 16+) or StikDebug on the app containing this binary. Plain 'node app.js' now uses JIT; --jitless remains as an explicit fallback." --prerelease
           gh release upload "$NODE_REF" "node-${NODE_REF}-iphoneos-arm64" ../entitlements.plist --clobber -R "$GITHUB_REPOSITORY"

@@ -7,12 +7,13 @@ set -eux
 SRC="${1:?usage: ios-source-fixups.sh <node-src-dir>}"
 cd "$SRC"
 
-# --- V8 runtime defaults: JIT enabled, lite mode disabled ---
+# --- V8 runtime defaults: JIT + W^X-safe scheduling enabled ---
 # The iOS GYP path leaves V8_LITE_MODE defined, which makes both `lite_mode`
-# and `jitless` default true. That is why plain `node app.js` started jitless
-# even though the full compilers are compiled in and work with --no-jitless.
-# Flip the runtime defaults so plain `node app.js` uses JIT. --jitless stays
-# available as an explicit fallback, and --lite-mode still implies jitless.
+# and `jitless` default true. That is why plain `node app.js` started jitless.
+# This build's mprotect W^X patch also needs --predictable and --single-threaded
+# to avoid racing code-range flips. Make all four defaults safe so plain
+# `node app.js` just works. --jitless remains an explicit fallback, and
+# --lite-mode still implies jitless if someone deliberately asks for it.
 python3 - "deps/v8/src/flags/flag-definitions.h" <<'PY'
 import sys
 p = sys.argv[1]
@@ -22,6 +23,10 @@ s = s.replace("DEFINE_BOOL(lite_mode, V8_LITE_MODE_BOOL,",
               "DEFINE_BOOL(lite_mode, false,")
 s = s.replace("DEFINE_BOOL(jitless, V8_LITE_MODE_BOOL,",
               "DEFINE_BOOL(jitless, false,")
+s = s.replace("DEFINE_BOOL(predictable, false,",
+              "DEFINE_BOOL(predictable, true,")
+s = s.replace("DEFINE_BOOL(single_threaded, false,",
+              "DEFINE_BOOL(single_threaded, true,")
 # Future-proof: newer V8 may gate jitless behind a readonly build-time flag.
 s = s.replace("#define V8_JITLESS_BOOL true", "#define V8_JITLESS_BOOL false")
 s = s.replace("DEFINE_BOOL_READONLY(jitless, true,",
@@ -29,7 +34,7 @@ s = s.replace("DEFINE_BOOL_READONLY(jitless, true,",
 if s == orig:
     raise SystemExit("V8 flag-default anchors not found — Node layout changed?")
 open(p, "w").write(s)
-print("fixup: V8 defaults to JIT enabled (lite_mode/jitless default false)")
+print("fixup: V8 defaults to JIT + predictable/single-threaded on iOS")
 PY
 
 # --- Rust crates: build for the iOS target, not the macOS host ---
