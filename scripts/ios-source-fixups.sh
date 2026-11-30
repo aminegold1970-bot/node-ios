@@ -39,75 +39,44 @@ PY
 # build/link the same iOS libnode_crates.a. Host executables (mksnapshot,
 # node_js2c, ...) are macOS binaries and ld64 rejects that archive. Override
 # the cargo flags and library path for the host toolset only; the target
-# toolset keeps the iOS archive from configure.py above.
+# toolset keeps the iOS archive from configure.py above. The override must
+# live inside the target's 'variables' section: gyp only applies conditions
+# there to variables used in the same target's actions/link_settings.
 python3 - "deps/crates/crates.gyp" <<'PY'
 import sys
 f = sys.argv[1]
 s = open(f).read()
-old = """      'conditions': [
-        ['OS=="win"', {
-          'actions': [
+old = """      'target_name': 'node_crates',
+      'type': 'none',
+      'toolsets': ['host', 'target'],
+      'hard_dependency': 1,
 """
-new = """      'conditions': [
-        # Host tools must link a macOS archive; the iOS Rust target is only
-        # for the target toolset. configure.py sets cargo_rust_target globally,
-        # so override both the cargo flags and library path for host here.
-        ['_toolset=="host"', {
-          'variables': {
-            'cargo_build_flags': ['--release'],
-            'node_crates_libpath': '<(SHARED_INTERMEDIATE_DIR)/release/<(STATIC_LIB_PREFIX)node_crates<(STATIC_LIB_SUFFIX)',
-          },
-        }],
-        ['OS=="win"', {
-          'actions': [
+new = """      'target_name': 'node_crates',
+      'type': 'none',
+      'toolsets': ['host', 'target'],
+      'hard_dependency': 1,
+      'variables': {
+        'conditions': [
+          ['_toolset=="host"', {
+            'conditions': [
+              ['build_type=="Release"', {
+                'cargo_build_flags': ['--release'],
+                'node_crates_libpath': '<(SHARED_INTERMEDIATE_DIR)/release/<(STATIC_LIB_PREFIX)node_crates<(STATIC_LIB_SUFFIX)',
+              }, {
+                'cargo_build_flags': [],
+                'node_crates_libpath': '<(SHARED_INTERMEDIATE_DIR)/debug/<(STATIC_LIB_PREFIX)node_crates<(STATIC_LIB_SUFFIX)',
+              }],
+            ],
+          }],
+        ],
+      },
 """
 if s.count(old) != 1:
-    raise SystemExit("crates.gyp node_crates conditions anchor not found — layout changed?")
-if "node_crates_libpath" in new and new not in s:
+    raise SystemExit("crates.gyp node_crates header anchor not found — layout changed?")
+if "'_toolset==\"host\"'" not in s:
     s = s.replace(old, new, 1)
 open(f, "w").write(s)
 print("fixup: host toolset builds Rust crates for macOS; target stays iOS")
-PY
-
-# --- Host V8 tools don't need Temporal/Rust ---
-# mksnapshot and friends are macOS executables built from the host toolset.
-# Upstream v8.gyp pulls temporal_capi (and thus libnode_crates.a) into V8 for
-# both toolsets. On iOS cross-builds the only Rust archive we build is the
-# iOS one, so linking it into a macOS host tool fails. Host tools never run
-# Temporal JS during the build, so drop that dependency for the host toolset.
-python3 - "tools/v8_gypfiles/v8.gyp" <<'PY'
-import sys
-f = sys.argv[1]
-s = open(f).read()
-old1 = """        ['v8_enable_temporal_support==1 and node_shared_temporal_capi=="false"', {
-          'dependencies': [
-            '../../deps/crates/crates.gyp:temporal_capi',
-          ],
-        }],
-"""
-new1 = """        ['v8_enable_temporal_support==1 and node_shared_temporal_capi=="false" and _toolset!="host"', {
-          'dependencies': [
-            '../../deps/crates/crates.gyp:temporal_capi',
-          ],
-        }],
-"""
-old2 = """            ['node_shared_temporal_capi=="false"', {
-              'dependencies': [
-                '../../deps/crates/crates.gyp:temporal_capi',
-              ],
-            }],
-"""
-new2 = """            ['node_shared_temporal_capi=="false" and _toolset!="host"', {
-              'dependencies': [
-                '../../deps/crates/crates.gyp:temporal_capi',
-              ],
-            }],
-"""
-if s.count(old1) != 1 or s.count(old2) != 1:
-    raise SystemExit("v8.gyp temporal_capi anchors not found — V8 layout changed?")
-s = s.replace(old1, new1, 1).replace(old2, new2, 1)
-open(f, "w").write(s)
-print("fixup: host V8 toolset skips Temporal/Rust dependency")
 PY
 
 # --- gyp make generator: drop GNU --start-group/--end-group ---
