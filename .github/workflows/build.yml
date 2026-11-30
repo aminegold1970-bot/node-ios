@@ -1,6 +1,6 @@
 name: build
 
-# Cross-compile Node.js for jailbroken iOS 15 arm64 (Dopamine / rootless, iphoneos-arm64).
+# Cross-compile Node.js for iOS 15+ arm64 (A9-A13; TrollStore/Dopamine/StikDebug JIT).
 # The whole iOS-specific patch set lives in scripts/ios-source-fixups.sh.
 
 on:
@@ -13,6 +13,7 @@ on:
     paths:
       - ".github/workflows/build.yml"
       - "scripts/ios-source-fixups.sh"
+      - "entitlements.plist"
 
 permissions:
   contents: write
@@ -121,5 +122,5 @@ jobs:
           gh release view "$NODE_REF" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$NODE_REF" -R "$GITHUB_REPOSITORY" \
                  --title "Node $NODE_REF for iOS arm64" \
-                 --notes "Cross-compiled Node $NODE_REF for jailbroken iOS 15 arm64, with full JIT (JavaScript + WebAssembly) on the A9 via mprotect W^X. Run with --predictable --single-threaded for JIT; --jitless is available as a fallback." --prerelease
+                 --notes "Cross-compiled Node $NODE_REF for iOS 15+ arm64 (A9-A13), with full JIT (JavaScript + WebAssembly) via mprotect W^X. Signed with get-task-allow only: use TrollStore Open with JIT (Developer Mode on iOS 16+) or StikDebug on the app containing this binary. Run with --predictable --single-threaded for JIT; --jitless is available as a fallback." --prerelease
           gh release upload "$NODE_REF" "node-${NODE_REF}-iphoneos-arm64" ../entitlements.plist --clobber -R "$GITHUB_REPOSITORY"

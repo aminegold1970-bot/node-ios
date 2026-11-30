@@ -3,6 +3,7 @@
 <plist version="1.0"><dict>
   <key>platform-application</key><true/>
   <key>com.apple.private.security.no-container</key><true/>
-  <key>dynamic-codesigning</key><true/>
+  <!-- dynamic-codesigning is banned on A12+ from iOS 15 onward. TrollStore's
+       debugger-based JIT needs only get-task-allow (plus Developer Mode). -->
   <key>get-task-allow</key><true/>
 </dict></plist>
